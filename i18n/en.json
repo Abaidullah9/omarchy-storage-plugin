@@ -1,0 +1,18 @@
+{
+  "storage.title": "Storage",
+  "storage.subtitle": "Free and total space on your drives",
+  "storage.tooltip": "%1 free of %2 on %3 (%4% used)",
+  "storage.detail": "%1 free · %2 total · %3 used (%4%)",
+  "storage.hint": "R refresh · O open drive · Esc close",
+  "storage.noData": "no data",
+  "storage.errorNoDisks": "No disk information available",
+  "storage.errorTooLarge": "Disk information too large",
+  "storage.refresh": "Refresh",
+  "storage.refreshTooltip": "Check disk space now",
+  "storage.refreshing": "Refreshing…",
+  "storage.openDrive": "Open drive",
+  "storage.openDriveTooltip": "Open the drive in your file manager",
+  "storage.updatedJustNow": "Updated just now",
+  "storage.updatedSeconds": "Updated %1s ago",
+  "storage.updatedMinutes": "Updated %1m ago"
+}

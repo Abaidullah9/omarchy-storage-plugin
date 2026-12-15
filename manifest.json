@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.abaidullah9.storage",
+  "name": "Storage",
+  "version": "1.1.0",
+  "author": "Abaidullah9",
+  "license": "MIT",
+  "description": "Free and total disk space in the Omarchy bar, with a drive details card.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "Storage",
+    "description": "Shows remaining and total disk space for your drives.",
+    "category": "Widgets",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 60
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 15,
+        "max": 600,
+        "step": 15,
+        "defaultValue": 60
+      }
+    ]
+  }
+}
