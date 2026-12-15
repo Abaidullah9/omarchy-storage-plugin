@@ -1,10 +1,10 @@
 import QtQuick
 import QtQuick.Effects
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "StorageModel.js" as StorageModel
 
 BarWidget {
   id: root
@@ -13,36 +13,48 @@ BarWidget {
   property bool popupOpen: false
   property var disks: []
   property bool ready: false
-  property string errorText: ""
+  property string errorKey: ""
   property double lastScanMs: 0
   property double nowMs: Date.now()
   property bool refreshing: false
+  property bool scanning: false
+  property bool scanPending: false
+  property bool scanReceivedOutput: false
+  property bool scanTimedOut: false
+  property string lastLoggedStderr: ""
+  property bool autoScan: true
 
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
-  readonly property string fontFamily: bar ? bar.fontFamily : "JetBrainsMono Nerd Font"
+  readonly property var resolvedSettings: StorageModel.normalizeSettings(root.settings)
+  readonly property int intervalSec: resolvedSettings.refreshIntervalSec
+  readonly property int warningThreshold: resolvedSettings.warningThreshold
+  readonly property string unitSystem: resolvedSettings.unitSystem
+  readonly property string primaryMount: resolvedSettings.primaryMount
+  readonly property string barScope: resolvedSettings.barScope
 
-  readonly property int intervalSec: {
-    var value = root.settings ? Number(root.settings.refreshIntervalSec) : NaN
-    if (!isFinite(value) || value < 15) return 60
-    return Math.min(600, Math.round(value))
-  }
+  // Every color comes from Omarchy's active theme roles (colors.toml + shell.toml):
+  // bar ink tracks adaptive barForeground (opaque, glassy, transparent);
+  // popup surfaces track Color.popups, Color.accent, Color.warning, Color.urgent, Color.muted.
+  readonly property color barForeground: bar ? bar.barForeground : Commons.Color.bar.text
+  readonly property color barUrgent: bar ? bar.urgent : Commons.Color.bar.active
+  readonly property color popupForeground: Commons.Color.popups.text
+  readonly property color popupMuted: Util.mix(Commons.Color.popups.text, Commons.Color.muted, 0.45)
+  readonly property color popupAccent: Commons.Color.accent
+  readonly property color popupWarning: Commons.Color.warning
+  readonly property color popupUrgent: Commons.Color.urgent
+  readonly property color meterTrack: Util.alpha(popupForeground, 0.18)
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  // One monochrome asset, tinted to the shell's foreground at draw time.
-  // It therefore matches the bar on dark, light, or translucent backgrounds.
+  // Reactive error text so live language switches re-render errors too.
+  readonly property string errorText: errorKey !== "" ? strings.t(errorKey) : ""
+
+  // One pure-white SVG asset tinted via MultiEffect colorization at draw time,
+  // preserving translucent deck depth and anti-aliased edges on every theme.
   readonly property url logoSource: Qt.resolvedUrl("assets/storage.svg")
 
-  // The root filesystem is the one that matters for the bar label; the card
-  // lists the rest. Falling back to the first real drive keeps this useful on
-  // machines without a separate / mount.
-  readonly property var primary: {
-    var list = root.disks
-    for (var i = 0; i < list.length; i++)
-      if (list[i] && list[i].mount === "/") return list[i]
-    return list.length > 0 ? list[0] : null
-  }
-
-  readonly property bool lowSpace: !!root.primary && Number(root.primary.percent) >= 90
+  readonly property var primary: StorageModel.pickPrimaryDisk(root.disks, root.primaryMount)
+  readonly property var summary: StorageModel.summarizeStorage(root.disks, root.primaryMount, root.barScope)
+  readonly property bool lowSpace: StorageModel.isLowSpace(root.primary, root.warningThreshold)
+    || (root.summary.valid && StorageModel.isLowSpace(root.summary, root.warningThreshold))
 
   Commons.Translations {
     id: strings
@@ -51,86 +63,121 @@ BarWidget {
 
   function close() { popupOpen = false }
 
-  function alpha(color, amount) {
-    return Qt.rgba(color.r, color.g, color.b, amount)
+  function severityColor(severity) {
+    if (severity === "urgent") return root.popupUrgent
+    if (severity === "warning") return root.popupWarning
+    return root.popupAccent
+  }
+
+  function formatNumberLocalized(value, decimals) {
+    return Commons.I18n.formatNumber(value, decimals)
   }
 
   function formatBytes(value) {
-    var n = Number(value)
-    if (!isFinite(n) || n < 0) return "–"
-    var units = ["B", "K", "M", "G", "T", "P"]
-    var i = 0
-    while (n >= 1024 && i < units.length - 1) {
-      n = n / 1024
-      i++
-    }
-    var decimals = i === 0 || n >= 100 ? 0 : 1
-    return Commons.I18n.formatNumber(n, decimals) + units[i]
+    return StorageModel.formatBytes(value, root.unitSystem, root.formatNumberLocalized)
+  }
+
+  function formatCompactBytes(value) {
+    return StorageModel.formatCompactBytes(value, root.unitSystem, root.formatNumberLocalized)
   }
 
   function chipText() {
-    var disk = root.primary
-    if (!disk) return strings.t("storage.noData")
-    return formatBytes(disk.avail) + " / " + formatBytes(disk.size)
+    if (!root.summary.valid) {
+      if (root.errorKey === "" && (root.scanning || (!root.ready && root.lastScanMs === 0)))
+        return "\u2026"
+      return strings.t("storage.noData")
+    }
+    return root.formatBytes(root.summary.avail)
   }
 
-  // A vertical bar is only as wide as root.barSize, so it shows the free
-  // space alone; the card and tooltip still carry the full numbers.
+  // A vertical bar is only as wide as root.barSize (28px by default), so it
+  // uses compact single-letter units ("202G", "4.2G"); the card and tooltip
+  // keep the full numbers.
   function compactChipText() {
-    var disk = root.primary
-    if (!disk) return strings.t("storage.noData")
-    return formatBytes(disk.avail)
+    if (!root.summary.valid) {
+      if (root.errorKey === "" && (root.scanning || (!root.ready && root.lastScanMs === 0)))
+        return "\u2026"
+      return "\u2013"
+    }
+    return root.formatCompactBytes(root.summary.avail)
   }
 
   function tooltipText() {
-    var disk = root.primary
-    if (!disk) return root.errorText || strings.t("storage.title")
-    return strings.t("storage.tooltip")
-      .arg(formatBytes(disk.avail))
-      .arg(formatBytes(disk.size))
-      .arg(String(disk.mount || "").substring(0, 40))
-      .arg(Commons.I18n.formatNumber(Math.round(Number(disk.percent) || 0)))
+    if (!root.summary.valid) {
+      return StorageModel.sanitizePlainText(root.errorText || strings.t("storage.title"), 120)
+    }
+    if (root.barScope === "total" && root.summary.driveCount > 1) {
+      return StorageModel.sanitizePlainText(
+        strings.t("storage.tooltipTotal")
+          .arg(root.formatBytes(root.summary.avail))
+          .arg(root.formatBytes(root.summary.size))
+          .arg(Commons.I18n.formatNumber(root.summary.driveCount))
+          .arg(Commons.I18n.formatNumber(Math.round(Number(root.summary.percent) || 0))),
+        160
+      )
+    }
+    const disk = root.primary
+    if (!disk) {
+      return StorageModel.sanitizePlainText(root.errorText || strings.t("storage.title"), 120)
+    }
+    const safeMount = StorageModel.sanitizePlainText(disk.mount, 48)
+    return StorageModel.sanitizePlainText(
+      strings.t("storage.tooltip")
+        .arg(root.formatBytes(disk.avail))
+        .arg(root.formatBytes(disk.size))
+        .arg(safeMount)
+        .arg(Commons.I18n.formatNumber(Math.round(Number(disk.percent) || 0))),
+      160
+    )
   }
 
   function detailText(disk) {
     if (!disk) return ""
     return strings.t("storage.detail")
-      .arg(formatBytes(disk.avail))
-      .arg(formatBytes(disk.size))
-      .arg(formatBytes(disk.used))
-      .arg(Commons.I18n.formatNumber(Math.round(Number(disk.percent) || 0)))
+      .arg(root.formatBytes(disk.avail))
+      .arg(root.formatBytes(disk.size))
+      .arg(root.formatBytes(disk.used))
   }
 
   function statusText() {
-    if (root.errorText) return root.errorText
-    if (!(root.lastScanMs > 0)) return ""
-    var seconds = Math.max(0, Math.floor((root.nowMs - root.lastScanMs) / 1000))
-    if (seconds < 5) return strings.t("storage.updatedJustNow")
-    if (seconds < 60) return strings.t("storage.updatedSeconds")
-      .arg(Commons.I18n.formatNumber(seconds))
-    return strings.t("storage.updatedMinutes")
-      .arg(Commons.I18n.formatNumber(Math.floor(seconds / 60)))
-  }
-
-  function shellQuote(value) {
-    return "'" + String(value || "").replace(/'/g, "'\\''") + "'"
+    if (root.errorText !== "" && root.disks.length > 0) return root.errorText
+    if (root.scanning && root.disks.length === 0) return strings.t("storage.scanning")
+    const info = StorageModel.statusTimeInfo(root.lastScanMs, root.nowMs)
+    if (!info.key) return ""
+    if (info.key === "storage.updatedJustNow") return strings.t(info.key)
+    return strings.t(info.key).arg(Commons.I18n.formatNumber(info.value))
   }
 
   function refresh() {
-    if (!dfProc.running) dfProc.running = true
+    if (dfProc.running) {
+      root.scanPending = true
+      return
+    }
+    root.scanPending = false
+    root.scanReceivedOutput = false
+    root.scanTimedOut = false
+    root.scanning = true
+    dfTimeout.restart()
+    dfProc.running = true
   }
 
   function triggerRefresh() {
-    refreshing = true
+    root.refreshing = true
     root.refresh()
     refreshWatch.restart()
   }
 
-  function openDrive() {
-    var disk = root.primary
-    if (!disk || !root.bar) return
-    root.bar.run("xdg-open " + root.shellQuote(disk.mount))
+  function openMount(mountPath) {
+    const target = String(mountPath || "")
+    if (!StorageModel.isSafeMountPath(target)) return
+    Util.execArgv(["xdg-open", target])
     root.close()
+  }
+
+  function openDrive() {
+    const disk = root.primary
+    if (!disk) return
+    root.openMount(disk.mount)
   }
 
   function handleKey(event) {
@@ -143,113 +190,112 @@ BarWidget {
     } else if (event.key === Qt.Key_Escape) {
       root.close()
       event.accepted = true
+    } else if (event.key === Qt.Key_Down || event.key === Qt.Key_J) {
+      Util.clampContentY(driveFlick, driveFlick.contentY + Style.space(48))
+      event.accepted = true
+    } else if (event.key === Qt.Key_Up || event.key === Qt.Key_K) {
+      Util.clampContentY(driveFlick, driveFlick.contentY - Style.space(48))
+      event.accepted = true
     }
   }
 
-  function fail(message) {
+  function fail(key) {
     root.refreshing = false
-    root.errorText = String(message || "")
+    root.errorKey = String(key || "storage.errorScanFailed")
     root.ready = root.disks.length > 0
     root.lastScanMs = Date.now()
+    root.nowMs = root.lastScanMs
   }
 
-  // Only aggregate numbers reach the widget. Text from the command is bounded,
-  // split, and validated; every display sink uses Text.PlainText below.
-  function applyDf(text) {
-    var raw = String(text || "")
-    if (raw.length > 65536) {
-      fail(strings.t("storage.errorTooLarge"))
+  function handleDfStdout(text) {
+    if (root.scanTimedOut) return
+    root.scanReceivedOutput = true
+    const parsed = StorageModel.parseDf(text)
+    if (!parsed.ok) {
+      root.fail(parsed.errorKey)
       return
     }
-
-    var lines = raw.split("\n")
-    var seen = {}
-    var result = []
-    for (var i = 1; i < lines.length && result.length < 12; i++) {
-      var cols = lines[i].trim().split(/\s+/)
-      if (cols.length < 6) continue
-
-      var source = cols[0].substring(0, 80)
-      var mount = cols.slice(5).join(" ").substring(0, 120)
-      if (source.indexOf("/dev/") !== 0) continue
-      if (mount === "/dev" || mount.indexOf("/dev/") === 0
-          || mount.indexOf("/proc") === 0 || mount.indexOf("/sys") === 0
-          || mount.indexOf("/run") === 0)
-        continue
-
-      var size = Number(cols[1])
-      var used = Number(cols[2])
-      var avail = Number(cols[3])
-      var percent = Number(String(cols[4]).replace("%", ""))
-      if (!isFinite(size) || size <= 0 || !isFinite(used) || used < 0
-          || !isFinite(avail) || avail < 0)
-        continue
-      if (!isFinite(percent) || percent < 0 || percent > 100)
-        percent = (used / size) * 100
-
-      var entry = {
-        source: source, size: size, used: used, avail: avail,
-        percent: Math.max(0, Math.min(100, percent)), mount: mount
-      }
-      var existing = seen[source]
-      if (existing === undefined) {
-        seen[source] = result.length
-        result.push(entry)
-      } else if (mount === "/" && result[existing].mount !== "/") {
-        result[existing] = entry
-      }
-    }
-
-    result.sort(function(a, b) {
-      if (a.mount === "/") return -1
-      if (b.mount === "/") return 1
-      return String(a.mount).localeCompare(String(b.mount))
-    })
-
-    if (result.length === 0) {
-      fail(strings.t("storage.errorNoDisks"))
-      return
-    }
-
-    root.disks = result
+    root.disks = parsed.disks
     root.ready = true
     root.refreshing = false
-    root.errorText = ""
+    root.errorKey = ""
+    root.lastLoggedStderr = ""
     root.lastScanMs = Date.now()
+    root.nowMs = root.lastScanMs
+  }
+
+  function handleDfStderr(text) {
+    const trimmed = String(text || "").trim()
+    if (trimmed !== "" && trimmed !== root.lastLoggedStderr) {
+      root.lastLoggedStderr = trimmed
+      console.warn("storage", trimmed)
+    }
   }
 
   Process {
     id: dfProc
     running: false
-    command: ["df", "-B1", "--output=source,size,used,avail,pcent,target"]
+    command: ["df", "-l", "-B1", "--output=source,fstype,size,used,avail,pcent,target"]
 
     // streamFinished carries no arguments: `text` is a property of the
     // collector. A function(text) handler would receive undefined.
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.applyDf(text)
+      onStreamFinished: root.handleDfStdout(text)
     }
 
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (text && text.trim() !== "") console.warn("storage", text.trim())
+      onStreamFinished: root.handleDfStderr(text)
+    }
+
+    onExited: function(exitCode) {
+      dfTimeout.stop()
+      root.scanning = false
+      root.refreshing = false
+      if (!root.scanTimedOut && !root.scanReceivedOutput) {
+        root.fail(exitCode !== 0 ? "storage.errorScanFailed" : "storage.errorNoDisks")
+      }
+      if (root.scanPending) {
+        root.scanPending = false
+        Qt.callLater(root.refresh)
+      }
+    }
+  }
+
+  // Kills a wedged `df` invocation so one hung filesystem never locks out future scans.
+  Timer {
+    id: dfTimeout
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      if (dfProc.running) {
+        root.scanTimedOut = true
+        root.scanning = false
+        dfProc.running = false
+        root.fail("storage.errorTimeout")
+      }
     }
   }
 
   Timer {
     id: refreshWatch
-    interval: 5000
+    interval: 8500
     repeat: false
     onTriggered: root.refreshing = false
   }
 
   Timer {
     id: startupScan
-    interval: 500 + Math.floor(Math.random() * 1500)
+    interval: 80
     repeat: false
     running: true
     onTriggered: {
-      root.refresh()
+      if (!root.autoScan) return
+      // Preserve synthetic data injected via `--set disks=...` in look previews.
+      if (root.disks.length === 0 || root.lastScanMs > 0) {
+        root.refresh()
+      }
       scanTimer.start()
     }
   }
@@ -259,12 +305,27 @@ BarWidget {
     interval: root.intervalSec * 1000
     repeat: true
     running: false
-    onTriggered: root.refresh()
+    onTriggered: {
+      if (root.bar && root.bar.sessionLocked) return
+      root.refresh()
+    }
+  }
+
+  Connections {
+    target: root.bar
+    ignoreUnknownSignals: true
+    function onSessionLockedChanged() {
+      if (root.bar && !root.bar.sessionLocked && root.autoScan) {
+        if (Date.now() - root.lastScanMs >= root.intervalSec * 1000) {
+          root.refresh()
+        }
+      }
+    }
   }
 
   Timer {
     id: cardClock
-    interval: 15000
+    interval: 10000
     running: root.popupOpen
     repeat: true
     onTriggered: root.nowMs = Date.now()
@@ -273,48 +334,60 @@ BarWidget {
   onPopupOpenChanged: {
     if (popupOpen) {
       root.nowMs = Date.now()
-      if (Date.now() - root.lastScanMs > 15000) root.triggerRefresh()
+      driveFlick.contentY = 0
+      if (root.autoScan && (root.disks.length === 0 || Date.now() - root.lastScanMs > 15000)) {
+        root.triggerRefresh()
+      }
       Qt.callLater(card.forceActiveFocus)
     }
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "io.github.abaidullah9.storage"
-    function open(): string { root.popupOpen = true; return "ok" }
-    function close(): string { root.close(); return "ok" }
-    function toggle(): string { root.popupOpen = !root.popupOpen; return "ok" }
-    function refresh(): string { root.triggerRefresh(); return "ok" }
+    function open(): string {
+      root.broadcast("close")
+      root.popupOpen = true
+      return "ok"
+    }
+    function close(): string {
+      root.broadcast("close")
+      return "ok"
+    }
+    function toggle(): string {
+      if (root.popupOpen) {
+        root.broadcast("close")
+      } else {
+        root.broadcast("close")
+        root.popupOpen = true
+      }
+      return "ok"
+    }
+    function refresh(): string {
+      root.broadcast("triggerRefresh")
+      return "ok"
+    }
   }
 
-  component Logo: Item {
+  component StorageLogo: Item {
     id: logo
-    property int logoSize: 13
-    width: logo.logoSize
-    height: logo.logoSize
+    property real logoSize: 14
+    property color tintColor: root.barForeground
+    width: Math.round(logo.logoSize)
+    height: Math.round(logo.logoSize)
+    implicitWidth: width
+    implicitHeight: height
 
     Image {
-      id: logoSourceImage
       anchors.fill: parent
       source: root.logoSource
-      sourceSize.width: logo.logoSize * 2
-      sourceSize.height: logo.logoSize * 2
+      sourceSize.width: Math.max(16, Math.ceil(logo.width * Math.max(2, Screen.devicePixelRatio || 1)))
+      sourceSize.height: Math.max(16, Math.ceil(logo.height * Math.max(2, Screen.devicePixelRatio || 1)))
       fillMode: Image.PreserveAspectFit
-      visible: false
-      // Kept as a hidden layer so the mask effect can sample it as a texture.
-      layer.enabled: true
-    }
-
-    // Paint the shell's foreground through the logo's alpha, the same way the
-    // bar tints symbolic tray icons. That keeps it legible on any background.
-    Rectangle {
-      anchors.fill: parent
-      color: root.lowSpace ? root.urgent : root.foreground
+      smooth: true
       layer.enabled: true
       layer.effect: MultiEffect {
-        maskEnabled: true
-        maskSource: logoSourceImage
-        maskThresholdMin: 0.05
-        maskSpreadAtMin: 1.0
+        colorization: 1.0
+        colorizationColor: logo.tintColor
       }
     }
   }
@@ -322,7 +395,7 @@ BarWidget {
   component PlainText: Text {
     textFormat: Text.PlainText
     font.family: root.fontFamily
-    color: Commons.Color.popups.text
+    color: root.popupForeground
   }
 
   implicitWidth: button.implicitWidth
@@ -332,10 +405,11 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
+    labelVisible: false
+    hasVisualContent: true
     keepSpace: true
-    opacity: 1
-    implicitWidth: root.vertical ? root.barSize : chipLoader.implicitWidth + Style.space(10)
-    implicitHeight: root.vertical ? chipLoader.implicitHeight + Style.space(10) : root.barSize
+    implicitWidth: root.vertical ? root.barSize : chipLoader.implicitWidth + Style.space(14)
+    implicitHeight: root.vertical ? Math.max(root.barSize, chipLoader.implicitHeight + Style.space(8)) : root.barSize
     tooltipText: root.tooltipText()
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.triggerRefresh()
@@ -353,19 +427,21 @@ BarWidget {
       Row {
         spacing: Style.space(4)
         scale: button.pressScale
-        Behavior on scale {
-          NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
-        }
 
-        Logo { logoSize: 13; anchors.verticalCenter: parent.verticalCenter }
+        StorageLogo {
+          logoSize: Math.max(13, Math.round(Style.bar.iconSize * 1.12))
+          tintColor: (root.lowSpace || (root.errorKey !== "" && !root.summary.valid)) ? root.barUrgent : root.barForeground
+          anchors.verticalCenter: parent.verticalCenter
+        }
 
         Text {
           textFormat: Text.PlainText
           text: root.chipText()
-          color: root.lowSpace ? root.urgent : root.foreground
+          color: (root.lowSpace || (root.errorKey !== "" && !root.summary.valid)) ? root.barUrgent : root.barForeground
           font.family: root.fontFamily
-          font.pixelSize: 11
+          font.pixelSize: Math.max(10, Math.round(Style.font.body * 0.88))
           font.bold: true
+          renderType: Text.NativeRendering
           anchors.verticalCenter: parent.verticalCenter
         }
       }
@@ -374,22 +450,28 @@ BarWidget {
     Component {
       id: verticalChip
       Column {
+        width: Math.max(16, root.barSize - Style.space(4))
         spacing: Style.space(2)
         scale: button.pressScale
-        Behavior on scale {
-          NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
+
+        StorageLogo {
+          logoSize: Math.max(13, Math.round(Style.bar.iconSize * 1.12))
+          tintColor: (root.lowSpace || (root.errorKey !== "" && !root.summary.valid)) ? root.barUrgent : root.barForeground
+          anchors.horizontalCenter: parent.horizontalCenter
         }
 
-        Logo { logoSize: 13; anchors.horizontalCenter: parent.horizontalCenter }
-
         Text {
+          width: parent.width
           textFormat: Text.PlainText
           text: root.compactChipText()
-          color: root.lowSpace ? root.urgent : root.foreground
+          color: (root.lowSpace || (root.errorKey !== "" && !root.summary.valid)) ? root.barUrgent : root.barForeground
           font.family: root.fontFamily
-          font.pixelSize: 10
+          font.pixelSize: 9
           font.bold: true
-          anchors.horizontalCenter: parent.horizontalCenter
+          fontSizeMode: Text.HorizontalFit
+          minimumPixelSize: 7
+          horizontalAlignment: Text.AlignHCenter
+          renderType: Text.NativeRendering
         }
       }
     }
@@ -401,26 +483,34 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
-    contentHeight: popup.fittedContentHeight(card.implicitHeight, Style.space(440))
+    contentWidth: popup.fittedContentWidth(Style.space(356))
+    contentHeight: popup.fittedContentHeight(card.implicitHeight, Style.space(460))
 
     Column {
       id: card
       width: parent.width
-      spacing: Style.space(8)
+      spacing: Style.space(10)
       focus: true
 
       Keys.onPressed: function(event) { root.handleKey(event) }
       Component.onCompleted: if (root.popupOpen) Qt.callLater(card.forceActiveFocus)
 
       Row {
+        id: headerRow
         width: parent.width
         spacing: Style.space(10)
 
-        Logo { logoSize: 18; anchors.verticalCenter: parent.verticalCenter }
+        StorageLogo {
+          id: headerLogo
+          logoSize: Math.max(20, Math.round(Style.font.title * 1.35))
+          tintColor: (root.lowSpace || (root.errorKey !== "" && !root.primary))
+            ? root.popupUrgent
+            : root.popupAccent
+          anchors.verticalCenter: parent.verticalCenter
+        }
 
         Column {
-          width: parent.width - 18 - Style.space(10) - refreshButton.implicitWidth - openButton.implicitWidth - Style.space(8) * 2
+          width: Math.max(0, headerRow.width - headerLogo.width - refreshButton.implicitWidth - openButton.implicitWidth - headerRow.spacing * 3)
           anchors.verticalCenter: parent.verticalCenter
           spacing: Style.space(2)
 
@@ -435,25 +525,26 @@ BarWidget {
           PlainText {
             width: parent.width
             text: root.statusText()
-            color: root.foreground
-            opacity: 0.7
+            color: (root.errorKey !== "" && root.disks.length > 0) ? root.popupUrgent : root.popupMuted
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
+            visible: text !== ""
           }
         }
 
         Button {
           id: refreshButton
-          text: root.refreshing ? strings.t("storage.refreshing") : "\u{F021}"
-          foreground: root.foreground
-          tooltipText: strings.t("storage.refreshTooltip")
-          tooltipBackground: Commons.Color.popups.background
-          tooltipForeground: root.foreground
+          iconText: "\u{F0450}"
+          iconSize: Style.font.body
+          iconSpinning: root.refreshing
+          foreground: root.popupForeground
+          accent: root.popupAccent
           fontFamily: root.fontFamily
-          fontSize: 10
-          horizontalPadding: 8
-          verticalPadding: 5
+          horizontalPadding: Style.space(8)
+          verticalPadding: Style.space(6)
+          focusable: true
           active: root.refreshing
+          tooltipText: strings.t("storage.refreshTooltip")
           onClicked: {
             root.triggerRefresh()
             card.forceActiveFocus()
@@ -463,92 +554,235 @@ BarWidget {
 
         Button {
           id: openButton
-          text: "\u{F07C}"
-          foreground: root.foreground
-          tooltipText: strings.t("storage.openDriveTooltip")
-          tooltipBackground: Commons.Color.popups.background
-          tooltipForeground: root.foreground
+          iconText: "\u{F0770}"
+          iconSize: Style.font.body
+          foreground: root.popupForeground
+          accent: root.popupAccent
           fontFamily: root.fontFamily
-          fontSize: 10
-          horizontalPadding: 8
-          verticalPadding: 5
-          onClicked: {
-            root.openDrive()
-            card.forceActiveFocus()
-          }
+          horizontalPadding: Style.space(8)
+          verticalPadding: Style.space(6)
+          focusable: true
+          enabled: !!root.primary
+          opacity: enabled ? 1.0 : 0.4
+          tooltipText: strings.t("storage.openTooltip")
+          onClicked: root.openDrive()
           anchors.verticalCenter: parent.verticalCenter
         }
       }
 
-      Repeater {
-        model: root.popupOpen ? root.disks : []
-        delegate: Column {
-          id: row
-          required property var modelData
-          width: parent.width
-          spacing: Style.space(4)
+      PanelSeparator {
+        width: parent.width
+        foreground: root.popupForeground
+      }
 
-          readonly property real percent: Math.max(0, Math.min(100, Number(row.modelData.percent) || 0))
+      BorderSurface {
+        width: parent.width
+        visible: root.disks.length === 0
+        radius: Math.max(2, Style.cornerRadius)
+        color: Style.normalFillFor(root.popupForeground, root.popupAccent)
+        borderSpec: Border.controlSpec("normal", root.popupForeground, root.popupAccent)
+        implicitHeight: emptyCol.implicitHeight + Style.space(20)
 
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            PlainText {
-              id: mountLabel
-              text: String(row.modelData.mount || "").substring(0, 40)
-              font.pixelSize: Style.font.body
-              font.bold: true
-              elide: Text.ElideRight
-              width: Math.min(parent.width * 0.6, implicitWidth)
-            }
-
-            PlainText {
-              text: Commons.I18n.formatNumber(Math.round(row.percent)) + "%"
-              color: row.percent >= 90 ? root.urgent : Commons.Color.popups.text
-              font.pixelSize: Style.font.body
-              font.bold: true
-              horizontalAlignment: Text.AlignRight
-              width: parent.width - mountLabel.width - Style.space(8)
-            }
-          }
-
-          Rectangle {
-            width: parent.width
-            height: Math.max(4, Style.space(4))
-            radius: Math.max(1, Style.cornerRadius / 3)
-            color: root.alpha(root.foreground, 0.22)
-
-            Rectangle {
-              anchors.left: parent.left
-              anchors.top: parent.top
-              anchors.bottom: parent.bottom
-              width: parent.width * (row.percent / 100)
-              radius: Math.max(1, Style.cornerRadius / 3)
-              color: row.percent >= 90 ? root.alpha(root.urgent, 0.85) : root.alpha(root.foreground, 0.55)
-              Behavior on width {
-                NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
-              }
-            }
-          }
+        Column {
+          id: emptyCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.leftMargin: Style.space(12)
+          anchors.rightMargin: Style.space(12)
+          spacing: Style.space(8)
 
           PlainText {
             width: parent.width
-            text: root.detailText(row.modelData)
-            font.pixelSize: Style.font.caption
+            text: root.errorText !== "" ? root.errorText : strings.t("storage.scanning")
+            color: root.errorText !== "" ? root.popupUrgent : root.popupMuted
+            font.pixelSize: Style.font.body
             wrapMode: Text.WordWrap
+          }
+
+          Button {
+            visible: root.errorText !== ""
+            text: strings.t("storage.retry")
+            iconText: "\u{F0450}"
+            iconSize: Style.font.bodySmall
+            foreground: root.popupForeground
+            accent: root.popupAccent
+            fontFamily: root.fontFamily
+            bordered: true
+            focusable: true
+            onClicked: root.triggerRefresh()
           }
         }
       }
 
-      PlainText {
+      Flickable {
+        id: driveFlick
         width: parent.width
-        text: strings.t("storage.hint")
-        color: Commons.Color.popups.text
-        opacity: 0.6
-        font.pixelSize: Style.font.caption
-        wrapMode: Text.WordWrap
-        horizontalAlignment: Text.AlignHCenter
+        visible: root.disks.length > 0
+        height: Math.min(driveList.implicitHeight, Style.space(340))
+        contentWidth: width
+        contentHeight: driveList.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+
+        WheelHandler {
+          acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+          onWheel: function(event) {
+            if (driveFlick.contentHeight > driveFlick.height) {
+              Util.wheelScroll(driveFlick, event, Style.space(44))
+            }
+          }
+        }
+
+        Column {
+          id: driveList
+          width: driveFlick.width
+          spacing: Style.space(8)
+
+          Repeater {
+            model: root.popupOpen ? root.disks : []
+            delegate: BorderSurface {
+              id: rowCard
+              required property var modelData
+
+              readonly property real percent: Math.max(0, Math.min(100, Number(rowCard.modelData.percent) || 0))
+              readonly property string severity: StorageModel.usageSeverity(rowCard.modelData, root.warningThreshold)
+              readonly property color meterColor: root.severityColor(rowCard.severity)
+              readonly property string mountDisplay: StorageModel.sanitizePlainText(rowCard.modelData.mount, 48)
+              readonly property string fsDisplay: StorageModel.sanitizePlainText(rowCard.modelData.fstype || "", 16)
+              readonly property bool hovered: rowMouse.containsMouse
+
+              width: driveList.width
+              implicitHeight: rowInner.implicitHeight + Style.space(16)
+              radius: Math.max(2, Style.cornerRadius)
+              color: hovered
+                ? Style.hoverFillFor(root.popupForeground, root.popupAccent)
+                : Style.normalFillFor(root.popupForeground, root.popupAccent)
+              borderSpec: hovered
+                ? Border.controlSpec("hover-cursor", root.popupForeground, root.popupAccent)
+                : Border.controlSpec("normal", root.popupForeground, root.popupAccent)
+
+              Behavior on color {
+                ColorAnimation { duration: Style.duration(120) }
+              }
+
+              Column {
+                id: rowInner
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(10)
+                anchors.rightMargin: Style.space(10)
+                spacing: Style.space(6)
+
+                Item {
+                  id: rowHeader
+                  width: parent.width
+                  height: Math.max(mountLabel.implicitHeight, percentLabel.implicitHeight)
+
+                  Row {
+                    id: mountGroup
+                    anchors.left: parent.left
+                    anchors.right: percentLabel.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(6)
+
+                    PlainText {
+                      id: mountLabel
+                      text: rowCard.mountDisplay
+                      color: rowCard.hovered ? root.popupAccent : root.popupForeground
+                      font.pixelSize: Style.font.body
+                      font.bold: true
+                      elide: Text.ElideMiddle
+                      width: Math.max(0, Math.min(
+                        implicitWidth,
+                        mountGroup.width - (fsBadge.visible ? fsBadge.implicitWidth + mountGroup.spacing : 0)
+                      ))
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    PlainText {
+                      id: fsBadge
+                      visible: rowCard.fsDisplay !== ""
+                      text: rowCard.fsDisplay
+                      color: root.popupMuted
+                      font.pixelSize: Style.font.caption
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  PlainText {
+                    id: percentLabel
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: Commons.I18n.formatNumber(Math.round(rowCard.percent)) + "%"
+                    color: rowCard.severity === "normal" ? root.popupForeground : rowCard.meterColor
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                  }
+                }
+
+                Rectangle {
+                  width: parent.width
+                  height: Math.max(5, Style.space(5))
+                  radius: Math.max(2, height / 2)
+                  color: root.meterTrack
+
+                  Rectangle {
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: Math.max(rowCard.percent > 0 ? parent.height : 0, parent.width * (rowCard.percent / 100))
+                    radius: parent.radius
+                    color: rowCard.meterColor
+                    Behavior on width {
+                      NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+                    }
+                  }
+                }
+
+                Item {
+                  width: parent.width
+                  height: detailLabel.implicitHeight
+
+                  PlainText {
+                    id: detailLabel
+                    anchors.left: parent.left
+                    anchors.right: openCue.left
+                    anchors.rightMargin: Style.space(6)
+                    text: root.detailText(rowCard.modelData)
+                    color: root.popupMuted
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.WordWrap
+                  }
+
+                  PlainText {
+                    id: openCue
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "\u{F03CC}"
+                    color: root.popupAccent
+                    opacity: rowCard.hovered ? 0.9 : 0
+                    font.pixelSize: Style.font.caption
+                    Behavior on opacity {
+                      NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+                    }
+                  }
+                }
+              }
+
+              MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.openMount(rowCard.modelData.mount)
+              }
+            }
+          }
+        }
       }
     }
   }

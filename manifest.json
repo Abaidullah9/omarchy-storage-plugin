@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.abaidullah9.storage",
   "name": "Storage",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Abaidullah9",
   "license": "MIT",
-  "description": "Free and total disk space in the Omarchy bar, with a drive details card.",
+  "description": "Remaining disk space in the Omarchy bar, with a drive details card.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,22 +14,61 @@
   },
   "barWidget": {
     "displayName": "Storage",
-    "description": "Shows remaining and total disk space for your drives.",
+    "description": "Shows remaining SSD/HDD storage in the bar with a drive details card.",
     "category": "Widgets",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshIntervalSec": 60
+      "refreshIntervalSec": 60,
+      "warningThreshold": 90,
+      "unitSystem": "binary",
+      "barScope": "total",
+      "primaryMount": "/"
     },
     "schema": [
       {
         "key": "refreshIntervalSec",
         "type": "integer",
-        "label": "Refresh interval (seconds)",
+        "label": "Scan interval (seconds)",
         "min": 15,
         "max": 600,
         "step": 15,
         "defaultValue": 60
+      },
+      {
+        "key": "warningThreshold",
+        "type": "integer",
+        "label": "Low-space alert threshold (%)",
+        "min": 50,
+        "max": 99,
+        "step": 5,
+        "defaultValue": 90
+      },
+      {
+        "key": "unitSystem",
+        "type": "enum",
+        "label": "Unit system",
+        "options": [
+          "binary",
+          "decimal"
+        ],
+        "defaultValue": "binary"
+      },
+      {
+        "key": "barScope",
+        "type": "enum",
+        "label": "Bar remaining space scope",
+        "options": [
+          "total",
+          "primary"
+        ],
+        "defaultValue": "total"
+      },
+      {
+        "key": "primaryMount",
+        "type": "string",
+        "label": "Primary mount",
+        "defaultValue": "/"
       }
     ]
   }
