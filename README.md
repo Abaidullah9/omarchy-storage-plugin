@@ -6,7 +6,7 @@ The logo is a single monochrome asset tinted to the shell's foreground color, so
 
 ## Install
 
-Requires Omarchy 4.5 / 4.6+ and `df` from coreutils. No network access, no services, no sudo.
+Requires Omarchy 4.5 / 4.6+ and `df` from coreutils. No network access, no services, and no elevated privileges.
 
 ```sh
 omarchy plugin add https://github.com/Abaidullah9/omarchy-storage-plugin.git --enable
